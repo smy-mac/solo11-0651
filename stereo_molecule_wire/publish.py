@@ -31,7 +31,7 @@ class _FirstWrite:
         return size
 
 
-def publish(path, inputs, writer, *, checkpoint=None):
+def publish(path, inputs, writer, *, checkpoint=None, preflight=None):
     parent, target = os.path.split(path)
     if not target or target in ('.', '..') or target.casefold().startswith(PREFIX):
         raise WireError('output_path')
@@ -52,20 +52,25 @@ def publish(path, inputs, writer, *, checkpoint=None):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise WireError('output_busy') from None
-            _locked_publish(directory, target, staging, inputs, writer, checkpoint)
+            _locked_publish(directory, target, staging, inputs, writer, checkpoint, preflight)
         finally:
             os.close(fd)
     finally:
         os.close(directory)
 
 
-def _locked_publish(directory, target, staging, inputs, writer, checkpoint):
+def _locked_publish(directory, target, staging, inputs, writer, checkpoint, preflight=None):
     existing = _stat(directory, target)
     if existing is not None:
         if not stat.S_ISREG(existing.st_mode):
             raise WireError('output_type')
         if (existing.st_dev, existing.st_ino) in inputs:
             raise WireError('output_alias')
+    # Callers (e.g. bit repair) compare a start-of-request target snapshot here, while
+    # holding the same cooperative lock that guards the rename below.  Raising leaves
+    # the target untouched and creates no staging file.
+    if preflight is not None:
+        preflight(existing)
     stale = _stat(directory, staging)
     if stale is not None:
         if (not stat.S_ISREG(stale.st_mode) or stale.st_nlink != 1 or stale.st_uid != os.geteuid()
@@ -90,5 +95,6 @@ def _locked_publish(directory, target, staging, inputs, writer, checkpoint):
             os.unlink(staging, dir_fd=directory)
 
 
-def publish_bytes(path, inputs, data, *, checkpoint=None):
-    publish(path, inputs, lambda sink: write_all(sink, data), checkpoint=checkpoint)
+def publish_bytes(path, inputs, data, *, checkpoint=None, preflight=None):
+    publish(path, inputs, lambda sink: write_all(sink, data),
+            checkpoint=checkpoint, preflight=preflight)

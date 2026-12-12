@@ -2,34 +2,16 @@
 import argparse
 from contextlib import ExitStack
 import os
-import select
-import stat
 import sys
-import time
 
+from .cli_io import Input as _Input
 from .jsonio import graph_json, read_graph, read_mapping
 from .model import WireError, component, equivalent, renumber
 from .publish import publish, publish_bytes
+from .repair import (RepairFailure, repair_command)
 from .wire import decode_stream, encode
 
-
-class _Input:
-    def __init__(self, fd):
-        self.fd = fd
-        self.info = os.fstat(fd)
-        self.deadline = time.monotonic() + 30
-
-    def read(self, size):
-        if not stat.S_ISREG(self.info.st_mode):
-            timeout = max(0, self.deadline-time.monotonic())
-            poll = select.poll()
-            poll.register(self.fd, select.POLLIN)
-            if not timeout or not poll.poll(int(timeout*1000)+1):
-                raise WireError('input_timeout')
-        try:
-            return os.read(self.fd, size)
-        except BlockingIOError:
-            raise WireError('input_unavailable') from None
+REPAIR_OPERATIONS = ('repair', 'recover', 'restore')
 
 
 def parser():
@@ -47,10 +29,18 @@ def parser():
             command.add_argument('--map', dest='mapping')
         elif name != 'verify':
             command.add_argument('-o', required=True)
+    repair = commands.add_parser(
+        'repair', aliases=('recover', 'restore'),
+        help='recover the unique one/two-bit damaged SMW1 copy and publish it')
+    repair.add_argument('pack')
+    repair.add_argument('-o', required=True, help='delivery target path')
     return root
 
 
 def run(args, *, checkpoint=None):
+    operation = args.operation
+    if operation in REPAIR_OPERATIONS:
+        return repair_command(args.pack, args.o, checkpoint=checkpoint)
     fields = ('graph', 'pack', 'left', 'right', 'mapping')
     paths = {key: getattr(args, key) for key in fields if getattr(args, key, None) is not None}
     if list(paths.values()).count('-') > 1:
@@ -65,7 +55,6 @@ def run(args, *, checkpoint=None):
                 stack.callback(os.close, fd)
             sources[key] = _Input(fd)
         inputs = {(source.info.st_dev, source.info.st_ino) for source in sources.values()}
-        operation = args.operation
         if operation == 'equivalent':
             left = decode_stream(sources['left'])
             right = decode_stream(sources['right'])
@@ -90,7 +79,13 @@ def run(args, *, checkpoint=None):
 
 def main(argv=None, *, checkpoint=None):
     try:
-        run(parser().parse_args(argv), checkpoint=checkpoint)
+        parsed = parser().parse_args(argv)
+        try:
+            run(parsed, checkpoint=checkpoint)
+        except RepairFailure as error:
+            # Distinguishable outcomes: 2 ambiguous, 3 no candidate, 4 target conflict.
+            print(f'smw: {error}', file=sys.stderr)
+            return error.exit_code
     except (WireError, OSError) as error:
         print(f'smw: {error}', file=sys.stderr)
         return 1
