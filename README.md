@@ -39,6 +39,31 @@ assert decoder.finish() == graph
 
 `renumber` 接受完整单射字典或成对列表，按邻居排列修正标记。`component` 返回包含指定原子的完整连通组。`equivalent(left, right, mapping=None)` 比较全部显式字段，提供映射时先转换左图。图相等性由 ID 和显式标记确定。
 
+## 持久管道交接
+
+单包入口要求一条流恰好一份结构并在 EOF 交付；交接帧让多份结构复用同一条不关闭的本地管道，写入方可在一份传完前退出，接替写入方直接写下一份，收件进程不脱离管道。字节布局、资源边界和独立工具互操作见 [交接格式](HANDOFF.md)：
+
+```text
+record := u32le(length) || 完整 SMW1 包 || u32le(crc32)
+```
+
+```python
+from stereo_molecule_wire import HandoffSender, HandoffReceiver, HandoffFault
+
+sender = HandoffSender(sink)            # sink.write 接受 ≤64 KiB，返回实际写入数
+sender.send(unseekable_source)          # 每个源只读一遍；整包过 SMW1 校验才声明成功
+
+receiver = HandoffReceiver()
+for event in receiver.feed(chunk):      # 任意大小的到达字节，可多次调用
+    if isinstance(event, HandoffFault):
+        ...                             # 坏记录被报告并拒绝，同一会话继续恢复
+    else:
+        graph = event                   # 完整合法的 Graph，可当场 renumber
+receiver.finish()                       # 管道 EOF；半份交接抛 HandoffError
+```
+
+每条记录至多 150 KiB 管道字节，固定 8 字节附加开销（种子 43127 的 16 份基线结构实测增量恒为 8，预算上限 544）。收发两端除 SMW1 语义校验状态外各保留至多 64 KiB 交接字节，不转存磁盘。故障后在 64 KiB 滑动窗口内按 `u32le(length)` 紧跟 `SMW1` 锚点穷举重扫，每个候选独立完整验证，损坏记录恰好报告一次，紧随其后的合法结构恰好交付一次。
+
 ## 离线验证
 
 ```sh
