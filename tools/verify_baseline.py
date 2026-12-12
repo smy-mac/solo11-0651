@@ -312,6 +312,132 @@ def environment():
                 module_path=smw.__file__, source_root=str(ROOT))
 
 
+def handover_fixture():
+    """Eight disconnected 511-carbon chains from the fixed seed and pivots."""
+    rng = random.Random(SEED)
+    old = rng.sample(range(2**30, 2**31), 4088)
+    new = rng.sample(range(2**30, 2**31), 4088)
+
+    def prepare(ids, pivot):
+        segments = []
+        for index in range(8):
+            segment = list(ids[index*511:(index+1)*511])
+            where = segment.index(min(segment))
+            segment[where], segment[pivot] = segment[pivot], segment[where]
+            segments.append(segment)
+        return segments
+
+    old_segments, new_segments = prepare(old, 255), prepare(new, 0)
+    atoms = [(i, 6, 0, 0, 0) for segment in old_segments for i in segment]
+    bonds = sorted((min(a, b), max(a, b), 1) for segment in old_segments
+                   for a, b in zip(segment, segment[1:]))
+    mapping = sorted((a, b) for old_segment, new_segment in zip(old_segments, new_segments)
+                     for a, b in zip(old_segment, new_segment))
+    require((len(atoms), len(bonds), len(mapping)) == (4088, 4080, 4088), 'handover fixture scale')
+    for segment in old_segments:
+        require(segment[255] == min(segment), 'old pivot')
+    for segment in new_segments:
+        require(segment[0] == min(segment), 'new pivot')
+    return atoms, bonds, mapping
+
+
+def handover_round(directory, evidence):
+    """Full bidirectional handover through real files, one fresh process each."""
+    directory.mkdir()
+    atoms, bonds, mapping = handover_fixture()
+    old_json, map_json, inverse_json = (directory/name for name in ('old.json', 'map.json', 'inverse.json'))
+    old_json.write_bytes(dump({'atoms': atoms, 'bonds': bonds, 'stereo': []}))
+    map_json.write_bytes(dump(mapping))
+    inverse_json.write_bytes(dump([[new, old] for old, new in mapping]))
+    initial, delivered, restored = (directory/name for name in ('initial.smw', 'delivered.smw', 'restored.smw'))
+
+    succeeded = run_command('handover-encode', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                                'encode', old_json, '-o', initial], evidence, 120)
+    require(succeeded.returncode == 0, 'handover encode failed')
+    rejected = run_command('handover-plain-renumber', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                                       'renumber', initial, map_json, '-o', directory/'plain.smw'],
+                           evidence, 120)
+    require(rejected.returncode == 1 and b'depth_limit' in rejected.stderr, 'plain renumber should hit depth_limit')
+    produced = run_command('handover-deliver', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                                'handover', initial, '--map', map_json, '-o', delivered],
+                           evidence, 120)
+    require(produced.returncode == 0, 'handover delivery failed')
+    wire = delivered.read_bytes()
+    require(wire[:4] == b'SMW2' and len(wire) <= 49_152, 'delivered file does not fit the 48 KiB slot')
+    require(not (directory/'plain.smw').exists(), 'rejected renumber left output behind')
+
+    # The delivered file must read back on its own, with its full mapping.
+    decoded_json = directory/'delivered.json'
+    decoded = run_command('handover-decode', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                              'decode', delivered, '-o', decoded_json], evidence, 120)
+    require(decoded.returncode == 0, 'delivered file not independently readable')
+    graph, stored = smw_decoder(delivered)
+    expected = smw.renumber(smw.Graph(atoms, bonds), dict(mapping), _depth=2**31-1)
+    require(graph == expected and stored == dict(mapping), 'delivered graph or mapping mismatch')
+    require(json.loads(decoded_json.read_bytes()) == json.loads(dump(
+        {'atoms': [list(r) for r in expected.atoms], 'bonds': [list(r) for r in expected.bonds],
+         'stereo': []})), 'delivered JSON differs from mapped structure')
+
+    # The delivered file is itself a valid handover input: repeating its own
+    # mapping reproduces it, and the inverse mapping yields the original bytes.
+    again = run_command('handover-resend', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                            'handover', delivered, '--map', map_json,
+                                            '-o', directory/'again.smw'], evidence, 120)
+    require(again.returncode == 0 and (directory/'again.smw').read_bytes() == wire,
+            'delivered file is not stable under re-delivery')
+    refused = run_command('handover-no-map', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                              'handover', delivered, '-o', directory/'nomap.smw'], evidence, 120)
+    require(refused.returncode == 1 and not (directory/'nomap.smw').exists(),
+            'delivered file without a map was accepted')
+    second = run_command('handover-second', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                             'handover', delivered, '--map', inverse_json,
+                                             '-o', directory/'second.smw'], evidence, 120)
+    require(second.returncode == 0 and (directory/'second.smw').read_bytes() == initial.read_bytes(),
+            'second-pass handover did not restore the original SMW1 bytes')
+
+    restored_result = run_command('handover-inverse', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                                       'unhandover', delivered, inverse_json, '-o', restored],
+                                  evidence, 120)
+    require(restored_result.returncode == 0, 'inverse handover failed')
+    require(restored.read_bytes() == initial.read_bytes(),
+            'inverse delivery is not byte-identical to the original SMW1')
+
+    # Bad files leave the delivered target untouched and a resend completes it.
+    good = wire
+    for name, broken in (('truncated', good[:-1]), ('trailing', good+b'\0'),
+                         ('checksum', good[:-4]+b'\0\0\0\0')):
+        path = directory/f'bad-{name}.smw'
+        path.write_bytes(broken)
+        failed = run_command(f'handover-bad-{name}', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                                      'handover', path, '-o', delivered], evidence, 120)
+        require(failed.returncode == 1 and delivered.read_bytes() == good,
+                f'bad input {name} did not preserve the target')
+    retry = run_command('handover-retry', [PYTHON, '-B', '-m', 'stereo_molecule_wire',
+                                           'handover', initial, '--map', map_json, '-o', delivered], evidence, 120)
+    require(retry.returncode == 0 and delivered.read_bytes() == good, 'retry after bad input failed')
+    return dict(delivered_bytes=len(good), slot=49_152, atoms=len(atoms), bonds=len(bonds),
+                mapping=len(mapping))
+
+
+def smw_decoder(path):
+    from stereo_molecule_wire.handover import decode_handover
+    with path.open('rb') as source:
+        return decode_handover(source)
+
+
+def handover_runs(directory, evidence, report, deadline):
+    measurements = []
+    directory.mkdir()
+    for index in range(4):
+        result = handover_round(directory/f'round-{index}', evidence)
+        remaining(deadline)
+        measurements.append(dict(warmup=index == 0, **result))
+    report['handover'] = dict(seed=SEED, rounds=measurements,
+                              delivered_scope='complete SMW2 handover file bytes including header and CRC')
+    report['checks'].append(dict(name='bidirectional handover, inverse bytes, bad-input retry and 48 KiB slot',
+                                 passed=True))
+
+
 def verify(directory, report):
     deadline = time.monotonic()+600
     require(Path(smw.__file__).resolve().is_relative_to(ROOT), 'library imported outside checkout')
@@ -335,6 +461,7 @@ def verify(directory, report):
                                                               for rows, mapping, anchor in packs])).hexdigest())
     recovery(directory/'recovery', packs, evidence, deadline)
     report['checks'].append(dict(name='SIGKILL during file write, contention, old target and restart', passed=True))
+    handover_runs(directory/'handover', evidence, report, deadline)
     report['rounds'] = []
     for i in range(4):
         result = workload_round(directory/f'round-{i}', packs, evidence, deadline)

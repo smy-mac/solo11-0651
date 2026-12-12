@@ -13,7 +13,11 @@ python3 -B -m stereo_molecule_wire verify sample.smw
 python3 -B -m stereo_molecule_wire renumber sample.smw map.json -o renumbered.smw
 python3 -B -m stereo_molecule_wire component sample.smw 10 -o component.smw
 python3 -B -m stereo_molecule_wire equivalent sample.smw renumbered.smw --map map.json
+python3 -B -m stereo_molecule_wire handover old.smw --map map.json -o delivered.smw
+python3 -B -m stereo_molecule_wire unhandover delivered.smw inverse.json -o restored.smw
 ```
+
+`handover` 显式开启交接：输入可为图 JSON、完整 SMW1 或已交付的 SMW2 文件，按 `--map`（旧号到新号的单射映射）换号并发布。只要结果能由 SMW1 表示，产物就是现有编码器生成的规范 SMW1 字节（含空图）；仅当换号后的规范森林超过 SMW1 的深度上限、现有 `encode`/`renumber` 会报 `depth_limit` 时才写出 [SMW2 交接格式](FORMAT.md#smw2-交接格式)。SMW2 携带完整映射，接收方可用 `unhandover` 读回。对已交付文件再次 `handover` 必须给出 `--map`：既可重复该文件自身的映射，也可把它当作下一轮旧号到新号的映射继续换号，新文件仍保存最初到最终的完整映射。若逆映射后的原图可由 SMW1 表示，再次交付的产物须与最初的 SMW1 文件逐字节相同。SMW2 二进制最多 128 KiB，与 SMW1 一样以头声明全部计数和载荷长度，超限声明在读取载荷前拒绝。
 
 图 JSON 示例 `{"atoms":[[10,6,13,0,0],[20,1,0,0,0]],"bonds":[[10,20,1]],"stereo":[]}`。映射示例 `[[10,100],[20,200]]`。原子、键及映射行允许乱序，无向键和双键标记允许颠倒端点。解码 JSON 按规范顺序写出。每条命令最多一个输入路径可用 `-` 表示 stdin。非普通文件输入的等待期限为 30 秒，普通文件的读写依赖本地文件系统返回。`equivalent` 将合法比较结果输出为 JSON 布尔值。输入、状态或 I/O 故障使用非零退出码并在 stderr 报错。
 

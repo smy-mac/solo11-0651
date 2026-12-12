@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 MAX_ID = 2**31 - 1
-MAX_ATOMS, MAX_EDGES, MAX_DEPTH = 4096, 8192, 256
+MAX_ATOMS, MAX_EDGES, MAX_DEPTH, MAX_ATOM_STEPS = 4096, 8192, 256, 2**31 - 1
 VALENCE = {1: (0, 1, 0), 6: (3, 4, 3), 7: (2, 3, 4), 8: (1, 2, 3),
            **dict.fromkeys((9, 17, 35), (0, 1, None))}
 
@@ -29,10 +29,11 @@ def rows(source, width, limit):
     return result
 
 
-def forest(adj):
+def forest(adj, limit=MAX_DEPTH):
     """Return preorder, parent IDs and number of children per atom."""
     order, parents, children = [], {}, {}
     neighbors = {i: sorted(adj[i]) for i in adj}
+    steps = 0
     for root in sorted(adj):
         if root in parents:
             continue
@@ -45,7 +46,10 @@ def forest(adj):
             if neighbor is None:
                 stack.pop()
             elif neighbor not in parents:
-                if len(stack) == MAX_DEPTH:
+                steps += 1
+                if steps > MAX_ATOM_STEPS:
+                    raise WireError('depth_limit', ids=(neighbor,))
+                if len(stack) == limit:
                     raise WireError('depth_limit', ids=(neighbor,))
                 children[node] += 1
                 parents[neighbor], children[neighbor] = node, 0
@@ -67,7 +71,7 @@ class Graph:
     bonds: tuple
     stereo: tuple
 
-    def __init__(self, atoms=(), bonds=(), stereo=()):
+    def __init__(self, atoms=(), bonds=(), stereo=(), *, _depth=MAX_DEPTH):
         atoms = rows(atoms, 5, MAX_ATOMS)
         atoms_by_id = {}
         limits = {}
@@ -103,13 +107,13 @@ class Graph:
                 if atoms_by_id[a] != 6 or [v for k, v in adj[a].items() if k != b] != [1, 1]:
                     raise WireError('stereo', ids=pair)
             marks[pair] = code
-        forest(adj)
+        forest(adj, _depth)
         object.__setattr__(self, 'atoms', tuple(sorted(atoms)))
         object.__setattr__(self, 'bonds', tuple(sorted(bonds)))
         object.__setattr__(self, 'stereo', tuple(sorted((i, j, code) for (i, j), code in marks.items())))
 
 
-def renumber(graph, mapping):
+def renumber(graph, mapping, *, _depth=MAX_DEPTH):
     from collections.abc import Mapping
     try:
         pairs = rows(mapping.items() if isinstance(mapping, Mapping) else mapping, 2, MAX_ATOMS)
@@ -135,6 +139,7 @@ def renumber(graph, mapping):
         ((new[i], new[j], order) for i, j, order in graph.bonds),
         ((new[i], new[j], 3-code if odd(i, j) ^ odd(j, i) else code)
          for i, j, code in graph.stereo),
+        _depth=_depth,
     )
 
 
