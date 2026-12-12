@@ -1,4 +1,5 @@
 """Canonical SMW1 writer and incremental, EOF-committed SMW1 reader."""
+from array import array
 import struct
 import zlib
 
@@ -9,6 +10,14 @@ HEADER = struct.Struct('<4sHHIHH')
 CRC = struct.Struct('<I')
 CHUNK = 65536
 MAX_PAYLOAD = 128 * 1024
+
+# Preorder indices fit twelve bits because N <= MAX_ATOMS == 4096.
+INDEX_BITS = 12
+
+
+def pair_key(i, j):
+    """Pack an ascending pair of preorder indices into one nonzero u32 key."""
+    return (i << INDEX_BITS) | j
 
 
 def write_all(sink, data):
@@ -66,6 +75,71 @@ class _NeedMore(Exception):
     pass
 
 
+class CompactSet:
+    """Open-addressing set of nonzero 32-bit keys in a compact u32 table.
+
+    A waiting decoder used to retain a Python ``set`` plus boxed tuples for
+    every in-flight package.  All membership tests only need exact key
+    equality, so the keys are packed into an ``array('I')`` table: one
+    4-byte slot per entry instead of a multi-kilobyte Python set table and
+    per-record tuple objects.  The table owns its storage and never aliases
+    the caller's receive buffer.
+    """
+
+    __slots__ = ('_table', '_mask', '_count')
+
+    def __init__(self):
+        self._table = array('I', [0]) * 16
+        self._mask = 15
+        self._count = 0
+
+    @staticmethod
+    def _mix(key):
+        return (key * 0x9E3779B9) & 0xFFFFFFFF
+
+    def __contains__(self, key):
+        table = self._table
+        mask = self._mask
+        index = self._mix(key) & mask
+        while True:
+            slot = table[index]
+            if slot == 0:
+                return False
+            if slot == key:
+                return True
+            index = (index + 1) & mask
+
+    def add(self, key):
+        if self._count * 3 >= len(self._table) * 2:
+            self._resize(len(self._table) * 2)
+        table = self._table
+        mask = self._mask
+        index = self._mix(key) & mask
+        while True:
+            slot = table[index]
+            if slot == 0:
+                table[index] = key
+                self._count += 1
+                return
+            if slot == key:
+                return
+            index = (index + 1) & mask
+
+    def _resize(self, capacity):
+        old = self._table
+        table = array('I', [0]) * capacity
+        mask = capacity - 1
+        for key in old:
+            if key == 0:
+                continue
+            index = self._mix(key) & mask
+            while table[index] != 0:
+                index = (index + 1) & mask
+            table[index] = key
+        self._table = table
+        self._mask = mask
+
+
 class Decoder:
     def __init__(self):
         self.reset()
@@ -74,11 +148,28 @@ class Decoder:
         self.error = None
         self._phase = 'header'
         self._offset = self._position = self._checksum = 0
+        # Bytes of the record currently being reassembled from fragments.
         self._pending = bytearray()
-        self._atoms, self._bonds, self._marks = [], [], []
-        self._stack, self._roots, self._parents = [], [], []
-        self._ids, self._edges = set(), set()
-        self._previous = (-1, -1)
+        # Compact column stores for the package in flight.  Values are copied
+        # out of every feed fragment immediately, so a caller may overwrite or
+        # resize its shared bytearray as soon as feed() returns.
+        self._atom_id = array('I')
+        self._atom_z = array('B')
+        self._atom_mass = array('B')
+        self._atom_charge = array('b')
+        self._atom_tetra = array('B')
+        # Every bond (tree parent edges and ring closures) as preorder indices.
+        self._bond_i = array('H')
+        self._bond_j = array('H')
+        self._bond_order = array('B')
+        self._mark_i = array('H')
+        self._mark_j = array('H')
+        self._mark_code = array('B')
+        self._root = array('H')
+        self._parent_id = array('I')
+        self._ids = CompactSet()
+        self._edges = CompactSet()
+        self._stack, self._previous = [], (-1, -1)
         self._n = self._e = self._s = self._end = self._slots = 0
 
     def _active(self):
@@ -189,18 +280,20 @@ class Decoder:
         if node in self._ids:
             raise WireError('atom_id', self._offset, (node,))
         mass = self._var(1, 105) if ctrl & 8 else 0
-        child = len(self._atoms)
+        child = len(self._atom_id)
         slots = self._slots - attached + kids
-        if slots > self._n-child-1 or len(self._bonds)+attached+slots > self._e:
+        if slots > self._n-child-1 or len(self._bond_order)+attached+slots > self._e:
             raise WireError('child_budget', attr_offset+1, (node,))
         parent = None
         root = child
         if attached:
             parent, remaining = self._stack[-1]
-            root = self._roots[parent]
+            root = self._root[parent]
             self._stack[-1] = (parent, remaining-1)
-            self._bonds.append((self._atoms[parent][0], node, parent_order))
-            self._edges.add((parent, child))
+            self._bond_i.append(parent)
+            self._bond_j.append(child)
+            self._bond_order.append(parent_order)
+            self._edges.add(pair_key(parent, child))
         if kids:
             if len(self._stack) + 1 >= MAX_DEPTH:
                 raise WireError('depth_limit', self._offset, (node,))
@@ -209,10 +302,14 @@ class Decoder:
             while self._stack and not self._stack[-1][1]:
                 self._stack.pop()
         self._slots = slots
-        self._atoms.append((node, attr & 63, mass, (0, 1, -1)[charge], tetra))
+        self._atom_id.append(node)
+        self._atom_z.append(attr & 63)
+        self._atom_mass.append(mass)
+        self._atom_charge.append((0, 1, -1)[charge])
+        self._atom_tetra.append(tetra)
         self._ids.add(node)
-        self._roots.append(root)
-        self._parents.append(None if parent is None else self._atoms[parent][0])
+        self._root.append(root)
+        self._parent_id.append(0 if parent is None else self._atom_id[parent])
 
     def _pair(self, phase):
         i = self._var(0, self._n-1)
@@ -221,44 +318,63 @@ class Decoder:
         pair = (i, j)
         if pair <= self._previous:
             raise WireError('pair_order', self._offset)
-        a, b = self._atoms[i][0], self._atoms[j][0]
+        a, b = self._atom_id[i], self._atom_id[j]
+        key = pair_key(i, j)
         if phase == 'rings':
-            if value not in (1, 2, 3) or pair in self._edges or self._roots[i] != self._roots[j]:
+            if value not in (1, 2, 3) or key in self._edges or self._root[i] != self._root[j]:
                 raise WireError('ring_reference', self._offset, (a, b))
-            self._edges.add(pair)
-            self._bonds.append((a, b, value))
+            self._edges.add(key)
+            self._bond_i.append(i)
+            self._bond_j.append(j)
+            self._bond_order.append(value)
         else:
-            if value not in (1, 2) or pair not in self._edges:
+            if value not in (1, 2) or key not in self._edges:
                 raise WireError('stereo', self._offset, (a, b))
-            self._marks.append((a, b, value))
+            self._mark_i.append(i)
+            self._mark_j.append(j)
+            self._mark_code.append(value)
         self._previous = pair
 
     def _advance(self):
-        if self._phase == 'atoms' and len(self._atoms) == self._n:
+        if self._phase == 'atoms' and len(self._atom_id) == self._n:
             self._phase = 'rings'
-        if self._phase == 'rings' and len(self._bonds) == self._e:
+        if self._phase == 'rings' and len(self._bond_order) == self._e:
             self._phase = 'stereo'
             self._previous = (-1, -1)
-        if self._phase == 'stereo' and len(self._marks) == self._s:
+        if self._phase == 'stereo' and len(self._mark_code) == self._s:
             if self._offset != self._end:
                 raise WireError('payload_length', self._offset)
             self._phase = 'crc'
         if self._phase in ('atoms', 'rings', 'stereo'):
-            atoms_left = self._n - len(self._atoms)
-            edges_left = self._e - len(self._bonds)
+            atoms_left = self._n - len(self._atom_id)
+            edges_left = self._e - len(self._bond_order)
             possible_parents = atoms_left if self._slots else max(0, atoms_left-1)
-            minimum = atoms_left + max(0, edges_left-possible_parents) + self._s-len(self._marks)
+            minimum = atoms_left + max(0, edges_left-possible_parents) + self._s-len(self._mark_code)
             if self._end-self._offset < 3*minimum:
                 raise WireError('payload_boundary', self._offset)
+
+    def _atom_rows(self):
+        for k in range(self._n):
+            yield (self._atom_id[k], self._atom_z[k], self._atom_mass[k],
+                   self._atom_charge[k], self._atom_tetra[k])
+
+    def _bond_rows(self):
+        for i, j, order in zip(self._bond_i, self._bond_j, self._bond_order):
+            yield (self._atom_id[i], self._atom_id[j], order)
+
+    def _mark_rows(self):
+        for i, j, code in zip(self._mark_i, self._mark_j, self._mark_code):
+            yield (self._atom_id[i], self._atom_id[j], code)
 
     def finish(self):
         self._active()
         try:
             if self._phase != 'eof':
                 raise WireError('truncated', self._offset+len(self._pending))
-            graph = Graph(self._atoms, self._bonds, self._marks)
+            graph = Graph(self._atom_rows(), self._bond_rows(), self._mark_rows())
             order, parents, _ = forest(adjacency(graph.atoms, graph.bonds))
-            if order != [row[0] for row in self._atoms] or [parents[i] for i in order] != self._parents:
+            canonical_parents = array('I', (parents[node] or 0 for node in order))
+            if order != list(self._atom_id) or canonical_parents != self._parent_id:
                 raise WireError('noncanonical_forest', HEADER.size)
         except WireError as error:
             self._fail(error)
